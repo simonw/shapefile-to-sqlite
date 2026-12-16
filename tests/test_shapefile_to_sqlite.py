@@ -5,6 +5,8 @@ from pytest import approx
 import sqlite_utils
 import json
 import pathlib
+import copy
+import types
 import pytest
 
 
@@ -236,3 +238,119 @@ def assert_db_has_extracted_columns(db):
             table="features", column="slug", other_table="slug", other_column="id"
         )
     ]
+
+
+def make_feature(with_type=True):
+    feature = {
+        "id": "0",
+        "properties": {"id": 123, "slug": "uk", "about": "Rough area"},
+        "geometry": {"type": "Point", "coordinates": [1.5, 2.5]},
+    }
+    if with_type:
+        feature["type"] = "Feature"
+    return feature
+
+
+@pytest.mark.parametrize("kind", ["legacy-dict", "no-type-key", "read-only"])
+def test_import_features_does_not_mutate_feature(tmpdir, kind):
+    # Regression: yield_features used to feature.pop("type") and assign
+    # feature["id"], which fails for fiona.model.Feature (no "type" key) and
+    # mutated the caller's object
+    source = make_feature(with_type=kind == "legacy-dict")
+    original = copy.deepcopy(source)
+    feature = source
+    if kind == "read-only":
+        feature = types.MappingProxyType(
+            dict(source, properties=types.MappingProxyType(source["properties"]))
+        )
+    table = utils.import_features(
+        str(tmpdir / "output.db"),
+        "features",
+        [feature],
+        shapefile_crs=None,
+        extract_columns=(),
+    )
+    assert [
+        {
+            "id": 0,
+            "id_": 123,
+            "geometry": '{"type": "Point", "coordinates": [1.5, 2.5]}',
+            "slug": "uk",
+            "about": "Rough area",
+        }
+    ] == list(table.rows)
+    assert original == source
+
+
+def run_cli(tmpdir, *extra):
+    db_path = str(tmpdir / "output.db")
+    result = CliRunner().invoke(
+        cli.cli, [db_path, str(testdir / "features.shp"), *extra]
+    )
+    return db_path, result
+
+
+@pytest.mark.parametrize(
+    "args,expected_columns",
+    [
+        (["--include-field", "slug"], {"id", "geometry", "slug"}),
+        (["--exclude-field", "about"], {"id", "id_", "geometry", "slug"}),
+        (["--include-field", "id"], {"id", "id_", "geometry"}),
+        (
+            ["--include-field", "slug", "--include-field", "about"],
+            {"id", "geometry", "slug", "about"},
+        ),
+    ],
+)
+def test_field_filters_select_columns(tmpdir, args, expected_columns):
+    db_path, result = run_cli(tmpdir, *args)
+    assert 0 == result.exit_code, result.output
+    db = sqlite_utils.Database(db_path)
+    assert expected_columns == set(db["features"].columns_dict)
+    rows = list(db["features"].rows)
+    assert [0, 1] == [row["id"] for row in rows]
+    assert all(row["geometry"] for row in rows)
+
+
+def test_include_field_id_is_loaded_as_id_(tmpdir):
+    db_path, result = run_cli(tmpdir, "--include-field", "id")
+    assert 0 == result.exit_code, result.output
+    rows = list(sqlite_utils.Database(db_path)["features"].rows)
+    assert [(0, 123), (1, 456)] == [(row["id"], row["id_"]) for row in rows]
+
+
+def test_include_field_with_extract_column(tmpdir):
+    db_path, result = run_cli(tmpdir, "--include-field", "slug", "-c", "slug")
+    assert 0 == result.exit_code, result.output
+    assert_db_has_extracted_columns(sqlite_utils.Database(db_path))
+
+
+@pytest.mark.parametrize(
+    "args,expected_messages",
+    [
+        (
+            ["--include-field", "slug", "--exclude-field", "about"],
+            ["cannot be used together"],
+        ),
+        (["--include-field", "nope"], ["nope", "Available fields", "slug", "about"]),
+        (["--exclude-field", "nope"], ["nope", "Available fields", "slug", "about"]),
+        (["--include-field", "Slug"], ["Slug", "Available fields"]),
+        (["--include-field", "about", "-c", "slug"], ["Cannot extract column"]),
+        (["--exclude-field", "slug", "-c", "slug"], ["Cannot extract column"]),
+    ],
+)
+def test_field_filter_usage_errors(tmpdir, args, expected_messages):
+    db_path, result = run_cli(tmpdir, *args)
+    assert 2 == result.exit_code, result.output
+    for message in expected_messages:
+        assert message in result.output
+    assert not pathlib.Path(db_path).exists()
+
+
+@pytest.mark.skipif(not utils.find_spatialite(), reason="Could not find SpatiaLite")
+def test_include_field_spatialite(tmpdir):
+    db_path, result = run_cli(tmpdir, "--include-field", "slug", "--spatialite")
+    assert 0 == result.exit_code, result.output
+    db = sqlite_utils.Database(db_path)
+    assert {"id", "geometry", "slug"} == set(db["features"].columns_dict)
+    assert db["features"].columns_dict["slug"] is str

@@ -66,6 +66,16 @@ def validate_crs(ctx, param, value):
     help="Show extra information, including the CRS details",
     is_flag=True,
 )
+@click.option(
+    "--include-field",
+    multiple=True,
+    help="Only load this shapefile property (repeatable; not with --exclude-field)",
+)
+@click.option(
+    "--exclude-field",
+    multiple=True,
+    help="Skip this shapefile property (repeatable; not with --include-field)",
+)
 def cli(
     db_path,
     shapefile,
@@ -77,8 +87,25 @@ def cli(
     spatial_index,
     spatialite_mod,
     verbose,
+    include_field,
+    exclude_field,
 ):
     "Load shapefiles into a SQLite (optionally SpatiaLite) database"
+    if include_field and exclude_field:
+        raise click.UsageError(
+            "--include-field and --exclude-field cannot be used together"
+        )
+    selected = {
+        utils.output_column_name(name) for name in include_field or exclude_field
+    }
+    for column in extract_column:
+        if (include_field and column not in selected) or (
+            exclude_field and column in selected
+        ):
+            raise click.UsageError(
+                "Cannot extract column '{}': it is filtered out by "
+                "--include-field/--exclude-field".format(column)
+            )
     if verbose and crs:
         print("Output CRS: {}".format(crs))
         print(textwrap.indent(repr(crs), "  "))
@@ -88,6 +115,19 @@ def cli(
             openpath = "zip://{}".format(openpath)
         with fiona.open(openpath) as collection:
             print(openpath)
+            if include_field or exclude_field:
+                available = list(collection.schema["properties"])
+                missing = [
+                    name
+                    for name in include_field or exclude_field
+                    if name not in available
+                ]
+                if missing:
+                    raise click.UsageError(
+                        "Field(s) not found in {}: {}. Available fields: {}".format(
+                            openpath, ", ".join(missing), ", ".join(available)
+                        )
+                    )
             shapefile_crs = CRS.from_wkt(collection.crs_wkt) if collection.crs else None
             if shapefile_crs is not None:
                 # I need this to be a 'projected' CRS, not a 'bound' CRS
@@ -113,6 +153,8 @@ def cli(
                     spatialite=spatialite,
                     spatialite_mod=spatialite_mod,
                     spatial_index=spatial_index,
+                    include_fields=include_field,
+                    exclude_fields=exclude_field,
                 )
                 num_added = db_table.count
                 if verbose:

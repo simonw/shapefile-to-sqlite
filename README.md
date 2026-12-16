@@ -68,3 +68,12 @@ This will create a `agency` table with `id` and `name` columns, and will create 
 The `-c` option can be used multiple times.
 
 [CPAD_2020a_Units](https://calands.datasettes.com/calands/CPAD_2020a_Units) is an example of a table created using the `-c` option.
+
+## Filtering fields
+
+By default every property in the shapefile becomes a column. Use `--include-field` to load only some of them, or `--exclude-field` to skip some. Both can be repeated but not combined:
+
+    $ shapefile-to-sqlite my.db tracts.shp --include-field GEOID --include-field NAME
+    $ shapefile-to-sqlite my.db tracts.shp --exclude-field TRACTNS
+
+Names are case-sensitive and refer to the property names in the shapefile, before an `id` property is renamed to `id_`. The `id` primary key and `geometry` columns are always kept. A named field that does not exist in the shapefile, or a `-c` column that is filtered out, is reported as an error.
