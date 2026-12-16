@@ -27,6 +27,11 @@ class SpatiaLiteError(Exception):
 import json
 
 
+def output_column_name(property_name):
+    "Column name a shapefile property gets once the 'id' clash is resolved"
+    return "id_" if property_name.lower() == "id" else property_name
+
+
 def import_features(
     db_path,
     table,
@@ -38,7 +43,11 @@ def import_features(
     spatialite=False,
     spatialite_mod=None,
     spatial_index=False,
+    include_fields=None,
+    exclude_fields=None,
 ):
+    if include_fields and exclude_fields:
+        raise ValueError("include_fields and exclude_fields are mutually exclusive")
     db = sqlite_utils.Database(db_path)
     # We need to convert from shapefile_crs to target_crs
     transformer = None
@@ -57,25 +66,36 @@ def import_features(
 
     def yield_features():
         for feature in features:
-            if isinstance(feature["id"], str) and feature["id"].isdigit():
-                feature["id"] = int(feature["id"])
-            feature.pop("type")
-            properties = feature.pop("properties") or {}
+            # Build a new row instead of mutating the caller's feature: it may
+            # be a legacy dict or a fiona.model.Feature, which has no "type" key
+            feature_id = feature["id"]
+            if isinstance(feature_id, str) and feature_id.isdigit():
+                feature_id = int(feature_id)
+            properties = dict(feature["properties"] or {})
+            if include_fields:
+                properties = {
+                    k: v for k, v in properties.items() if k in include_fields
+                }
+            elif exclude_fields:
+                properties = {
+                    k: v for k, v in properties.items() if k not in exclude_fields
+                }
             for key in list(properties.keys()):
-                if key.lower() == "id":
-                    properties["id_"] = properties.pop(key)
-            feature.update(properties)
+                column = output_column_name(key)
+                if column != key:
+                    properties[column] = properties.pop(key)
             # Transform co-ordinates:
             geometry = feature["geometry"]
             if transformer:
                 geometry = transform(transformer.transform, shape(geometry))
             else:
                 geometry = shape(geometry)
+            row = {"id": feature_id, "geometry": None, **properties}
             if spatialite:
-                feature["geometry"] = geometry.wkt
+                row["geometry"] = geometry.wkt
             else:
-                feature["geometry"] = mapping(geometry)
-            yield feature
+                row["geometry"] = mapping(geometry)
+            yield row
 
     features_iter = yield_features()
 
